@@ -1,15 +1,9 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
-import stat
-import tempfile
-import zipfile
-from os import PathLike
 from pathlib import Path
 from typing import TypedDict, cast, final
-from urllib.request import urlopen
 
 import sublime
 from LSP.plugin import (
@@ -26,16 +20,27 @@ from LSP.plugin import (
 )
 from LSP.plugin.core.protocol import ResponseError
 from LSP.protocol import DocumentUri, TextDocumentIdentifier
+from lsp_utils import (
+    InstallDirectory,
+    PlatformAssets,
+    download_and_extract_github_asset,
+    select_platform_asset,
+)
 from typing_extensions import override
 
 SETTINGS_FILENAME = "LSP-clangd.sublime-settings"
-GITHUB_DL_URL = 'https://github.com/clangd/clangd/releases/download/'\
-                + '{release_tag}/clangd-{platform}-{release_tag}.zip'
 CLANGD_SETTING_TO_ARGUMENT = {
     "number-workers": "-j"
 }
 CLANGD_VERSION = "23.1.0"
 """The clangd release tag. You can find them on https://github.com/clangd/clangd/releases"""
+CLANGD_REPOSITORY = "clangd/clangd"
+CLANGD_ASSETS: PlatformAssets = {
+    "linux": f"clangd-linux-{CLANGD_VERSION}.zip",
+    "osx": f"clangd-mac-{CLANGD_VERSION}.zip",
+    "windows": f"clangd-windows-{CLANGD_VERSION}.zip",
+}
+CLANGD_BINARY = "bin/clangd.exe" if sublime.platform() == "windows" else "bin/clangd"
 
 
 def get_argument_for_setting(key: str) -> str:
@@ -76,28 +81,9 @@ def set_project_lsp_setting_and_save(window: sublime.Window, config_name: str, k
     window.set_project_data(project_data)
 
 
-def clangd_download_url():
-    platform = sublime.platform()
-    if platform == "osx":
-        platform = "mac"
-    return GITHUB_DL_URL.format(release_tag=CLANGD_VERSION, platform=platform)
-
-
-def download_file(url: str, file: str) -> None:
-    with urlopen(url) as response, open(file, "wb") as out_file:
-        shutil.copyfileobj(response, out_file)
-
-
-def download_server(path: str | PathLike[str]):
-    with tempfile.TemporaryDirectory() as tempdir:
-        zip_path = os.path.join(tempdir, "server.zip")
-
-        download_file(clangd_download_url(), zip_path)
-
-        with zipfile.ZipFile(zip_path, "r") as zip_file:
-            zip_file.extractall(tempdir)
-
-        shutil.move(os.path.join(tempdir, f"clangd_{CLANGD_VERSION}"), path)
+def download_clangd(path: Path) -> None:
+    asset = select_platform_asset(CLANGD_ASSETS)
+    download_and_extract_github_asset(CLANGD_REPOSITORY, CLANGD_VERSION, asset, path, executables=[CLANGD_BINARY])
 
 
 class FileStatus(TypedDict):
@@ -160,19 +146,7 @@ class Clangd(LspPlugin):
 
         # At this point clangd is not installed and
         # binary setting is "github" or "auto" -> perform installation
-
-        if cls.plugin_storage_path.is_dir():
-            shutil.rmtree(cls.plugin_storage_path)
-        cls.plugin_storage_path.mkdir(parents=True)
-        download_server(cls.plugin_storage_path)
-
-        # zip does not preserve file mode
-        path = cls.managed_clangd_path()
-        if not path:
-            # this should never happen
-            raise ValueError("installation failed silently")
-        st = os.stat(path)
-        os.chmod(path, st.st_mode | stat.S_IEXEC)
+        cls.managed_install_dir().install(download_clangd)
 
     @classmethod
     def clangd_path(cls, configuration: ClientConfig) -> Path | None:
@@ -195,9 +169,21 @@ class Clangd(LspPlugin):
 
     @classmethod
     def managed_clangd_path(cls) -> Path | None:
-        binary_name = "clangd.exe" if sublime.platform() == "windows" else "clangd"
-        path = cls.plugin_storage_path / f"clangd_{CLANGD_VERSION}" / "bin" / binary_name
-        return path if path.exists() else None
+        install_dir = cls.managed_install_dir()
+        if not install_dir.is_installed():
+            return None
+        # Installed already, so this only records that the installation is in use.
+        return install_dir.install(download_clangd) / CLANGD_BINARY
+
+    @classmethod
+    def managed_install_dir(cls) -> InstallDirectory:
+        return InstallDirectory(
+            cls.plugin_storage_path,
+            "server",
+            CLANGD_VERSION,
+            # unversioned directories (named "clangd_{version}") used by previous releases
+            legacy_dirs=list(cls.plugin_storage_path.glob("clangd_*")),
+        )
 
     def on_server_response_async(self, response: ServerResponse) -> None:
         if response['method'] == "textDocument/hover" and isinstance(response['result'], dict):
